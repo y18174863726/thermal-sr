@@ -1,0 +1,12 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# 数据集与压缩包（LLVIP 约 5GB，不入库）
+data/
+wheels/
+
+# 训练产物（小，保留入库；如不想入库可取消注释）
+# checkpoints*/
+# exports/

@@ -1,0 +1,10 @@
+# Python 3.11 (py -3.11)
+# torch: Windows pip 默认即 CPU 版；如有 NVIDIA GPU 可另装 CUDA 版加速训练
+torch>=2.2
+# TF 2.15 是最后一个 Keras 2 内置版本，导出脚本按 Keras 2 API 编写
+tensorflow-cpu==2.15.1
+numpy<2
+opencv-python>=4.9
+matplotlib>=3.8
+tqdm
+gdown>=5
