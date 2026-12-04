@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">ThermalImagingDemo</string>
+
+    <string name="iron_red">铁红</string>
+    <string name="white_hot">白热</string>
+    <string name="black_hot">黑热</string>
+
+    <string name="hint_wait">请等待</string>
+
+    <string name="ir_camera_power_on">热成像正在上电中,请稍等</string>
+
+    <string name="sr_toggle_on">超分:开</string>
+    <string name="sr_toggle_off">超分:关</string>
+    <string name="sr_fps_text">%1$.1f fps | 推理 %2$.0f ms | SR %3$s</string>
+</resources>

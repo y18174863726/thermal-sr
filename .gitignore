@@ -1,0 +1,24 @@
+*.iml
+.gradle
+/local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+
+# 各模块的构建产物（APK/中间文件都在这里，重点忽略）
+app/build/
+build/
+
+# IDE 整目录与其余杂项
+.idea/
+*.log
+Thumbs.db
