@@ -28,10 +28,10 @@ import timber.log.Timber;
  *
  * 渲染路径（onImageAvailable，运行在独立处理线程）：
  * 原生路径：YUYV 256x192 -> 原生伪彩 -> 原生右旋 -> 192x256 -> 双线性放大绘制
- * 超分路径：Y平面 -> SrEngine 2.5x（640x480）-> Java 伪彩LUT + Java 右旋 -> 480x640
+ * 超分路径：Y平面 -> SrEngine（W800xH480 各向异性）-> Java 伪彩LUT + Java 右旋 -> 480x800
  *
  * 超分路径的伪彩与旋转在 Java 侧实现：LUT 只用原生函数对 256 字节渐变条
- * 「学习」一次（与原生路径色彩完全一致），之后不再对 640x480 大缓冲调用
+ * 「学习」一次（与原生路径色彩完全一致），之后不再对 800x480 大缓冲调用
  * 厂商原生函数——其内部实现只对传感器原始尺寸(256x192)验证过。
  */
 public class CameraView extends TextureView implements ImageReader.OnImageAvailableListener {
@@ -40,7 +40,7 @@ public class CameraView extends TextureView implements ImageReader.OnImageAvaila
     private final byte[] imageDst = new byte[256 * 192 * 4];
     private final Bitmap bitmap = Bitmap.createBitmap(192, 256, Bitmap.Config.ARGB_8888);
 
-    // 超分路径缓冲（旋转域 landscape：256x192 -> 640x480）
+    // 超分路径缓冲（旋转域 landscape：256x192 -> 800x480）
     private final SrEngine srEngine = new SrEngine();
     private final byte[] srY = new byte[SrEngine.IN_W * SrEngine.IN_H];
     private final byte[] srGray = new byte[SrEngine.OUT_W * SrEngine.OUT_H];
@@ -142,7 +142,7 @@ public class CameraView extends TextureView implements ImageReader.OnImageAvaila
         return bitmap;
     }
 
-    /** 超分路径：Y 平面 -> 2.5x SR -> Java 伪彩LUT -> Java 右旋90 -> 480x640。 */
+    /** 超分路径：Y 平面 -> 各向异性 SR -> Java 伪彩LUT -> Java 右旋90 -> 480x800。 */
     private Bitmap renderSuperResolved(CommonParams.PseudoColorType pseudoColorMode) {
         try {
             // YUYV 中 Y 在偶数下标
@@ -164,7 +164,7 @@ public class CameraView extends TextureView implements ImageReader.OnImageAvaila
                 srPixels[i] = lut[srGray[i] & 0xFF];
             }
             renderStage = "rotate";
-            // 右旋90度：src W=640 H=480 -> dst W'=480 H'=640
+            // 右旋90度：src W=800 H=480 -> dst W'=480 H'=800（竖屏满屏）
             final int SW = SrEngine.OUT_W, SH = SrEngine.OUT_H;
             final int DW = SrEngine.OUT_H;
             for (int y = 0; y < SrEngine.OUT_W; y++) {

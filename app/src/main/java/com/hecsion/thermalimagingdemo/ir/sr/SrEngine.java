@@ -15,13 +15,15 @@ import java.nio.ByteOrder;
 import timber.log.Timber;
 
 /**
- * 热成像 2.5x 超分推理引擎（TFLite，支持 INT8 与 FLOAT32 模型）。
+ * 热成像超分推理引擎（TFLite，支持 INT8 与 FLOAT32 模型，输出满屏 480x800）。
  *
  * 输入：YUYV 中的 Y 平面（旋转域 landscape，W=256 H=192），uint8。
- * 输出：640x480 uint8 灰度（旋转域），交由伪彩 LUT + 旋转后显示。
+ * 输出：480x800 uint8 灰度（旋转域 W=800 H=480），旋转后即 480x800 竖屏
+ * 满屏，显示端 1:1 直绘、无二次拉伸。各向异性倍率 (高2.5x, 宽3.125x)。
  * 默认加载 INT8（速度优先，量化损失仅 0.2dB）；删掉 int8 资产即用 FP32
- * （最清晰但约慢一倍）。传参用四维原始数组——该 32 位设备的 2.14 运行时
- * 在 ByteBuffer 路径上行为不稳定（FP32 必抛 BufferOverflowException）。
+ * （最清晰但约慢一倍）。传参按精度分岔（真机实测教训）：INT8 用直接
+ * ByteBuffer（无 IO 税）；FP32 用四维数组（该 32 位设备的 2.14 运行时
+ * ByteBuffer 对 FP32 必抛 BufferOverflowException）。
  */
 public final class SrEngine {
     /** 默认 INT8（速度优先，-0.2dB）；删掉 int8 资产即回落 FP32（最清晰，约慢一倍）。 */
@@ -35,7 +37,8 @@ public final class SrEngine {
     public static final boolean TRY_XNNPACK_ON_32BIT = false;
     public static final int IN_W = 256;
     public static final int IN_H = 192;
-    public static final int OUT_W = 640;
+    /** 旋转域 landscape：W=800 H=480；rotateRight90 后为竖屏 480 宽 x 800 高满屏。 */
+    public static final int OUT_W = 800;
     public static final int OUT_H = 480;
     private static final int IN_PIXELS = IN_W * IN_H;
     private static final int OUT_PIXELS = OUT_W * OUT_H;
