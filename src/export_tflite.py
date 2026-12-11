@@ -22,7 +22,7 @@ from dataset import build_index, split_by_sequence, deterministic_lr
 from model import EspcnThermalSR, load_model, calc_psnr
 
 IN_H, IN_W = 192, 256
-OUT_H, OUT_W = 480, 640
+OUT_H, OUT_W = 480, 800
 
 
 # ---------------------------------------------------------------- Keras 重建
@@ -50,7 +50,11 @@ def build_keras(feats: int, n_res: int) -> tuple[tf.keras.Model, list[tf.keras.l
     x = k.layers.Add()([x, feat])                       # 全局残差
     x = conv(25)(x)                                     # -> 25 通道
     x = tf.nn.depth_to_space(x, 5)                      # PixelShuffle(5) -> 5x
-    out = k.layers.AveragePooling2D(pool_size=2, strides=2)(x)  # /2 -> 2.5x
+    x = k.layers.AveragePooling2D(pool_size=2, strides=2)(x)  # /2 -> 2.5x
+    # 宽度级联：4:3 -> 5:3（480x640 -> 480x800），宽净 5/4
+    x = conv(25)(x)                                     # 1 -> 25 通道
+    x = tf.nn.depth_to_space(x, 5)                      # -> 5x
+    out = k.layers.AveragePooling2D(pool_size=(5, 4), strides=(5, 4))(x)  # 高/5 宽/4
     model = k.Model(inp, out, name="espcn_thermal_2_5x")
     return model, convs
 
@@ -61,7 +65,7 @@ def copy_weights(torch_model: EspcnThermalSR,
     t_convs = [torch_model.shallow[0]]
     for blk in torch_model.body:
         t_convs += [blk.conv1, blk.conv2]
-    t_convs += [torch_model.fusion, torch_model.upsample]
+    t_convs += [torch_model.fusion, torch_model.upsample, torch_model.width_conv]
     assert len(t_convs) == len(convs), f"{len(t_convs)} vs {len(convs)}"
     for tc, kc in zip(t_convs, convs):
         w = tc.weight.detach().cpu().numpy().transpose(2, 3, 1, 0)

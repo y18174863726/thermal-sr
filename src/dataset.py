@@ -28,6 +28,23 @@ from degrade import DegradationPipeline, HR_W, HR_H, LR_W, LR_H
 
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp")
 
+# 模型输出几何（旋转域 landscape）：(高2.5x, 宽3.125x) 各向异性，
+# 旋转后即 480x800 竖屏满屏（H5 屏幕分辨率），显示端 1:1 直绘
+OUT_W, OUT_H = 800, 480
+
+
+def stretch_to_out(hr: np.ndarray) -> np.ndarray:
+    """4:3 HR -> 5:3 目标域：宽度 1.25x 拉伸（高不变，按比例而非定尺寸）。
+
+    全帧 480x640 -> 480x800；训练 patch 240x320 -> 240x400（与模型 patch
+    输出一致）。训练映射与真机显示行为一致：LR 是 4:3 场景的均匀 2.5x
+    采样（传感器真实行为，退化管线不变），目标是该场景按屏幕比例拉伸后
+    的理想图。模型一步学会"超分+拉伸"，显示时不再经 createScaledBitmap
+    二次拉伸（会抹锐度）。
+    """
+    h, w = hr.shape[:2]
+    return cv2.resize(hr, (int(round(w * 5 / 4)), h), interpolation=cv2.INTER_CUBIC)
+
 
 @dataclass
 class IndexEntry:
@@ -88,13 +105,15 @@ def load_hr(path: str) -> np.ndarray:
 
 
 class ThermalSrDataset(Dataset):
-    """训练用随机 patch：HR 裁 CROP_H x CROP_W（= LR 96x128 x 2.5），
+    """训练用随机 patch：HR 裁 CROP_H x CROP_W（LR 为 96x128，模型输出 240x400），
     相比全帧训练 CPU 计算量降到 1/4，是 SR 的常规做法。
     输入缓存目录（480x640 PNG）可跳过大图解码，见 scripts/make_cache.py。
 
-    sharp_alpha > 0 时用锐化后的 HR 作为回归目标（LR 仍从原始 HR 退化）：
-    回归式 SR 偏软，故意让目标比真值更锐可显著提升观感清晰度，
-    代价是对原始 HR 的 PSNR 下降（观感与 PSNR 的经典取舍）。"""
+    回归目标 = stretch_to_out(HR)（4:3 -> 480x800 拉伸域）；LR 仍从原始
+    4:3 HR 均匀 2.5x 退化（如实模拟传感器采样）。
+    sharp_alpha > 0 时目标再叠加 unsharp 锐化（float 域）：回归式 SR 偏软，
+    故意让目标比真值更锐可显著提升观感清晰度，代价是对原始 HR 的 PSNR
+    下降（观感与 PSNR 的经典取舍）。"""
 
     CROP_H = 240
     CROP_W = 320
@@ -126,11 +145,12 @@ class ThermalSrDataset(Dataset):
         lr = DegradationPipeline(train=self.train,
                                  seed=random.randrange(1 << 30),
                                  **self.degrade_params).degrade(hr)
-        target = hr
+        # 目标 = 拉伸到输出域的 HR（先拉伸后锐化：锐化作用于最终想要的样子）
+        target = stretch_to_out(hr)
         if self.sharp_alpha > 0:
             # 必须 float 域做差：uint8 减法在 numpy 里会回绕（暗边变 250+），
             # 之前两版训练烂掉正是这个原因
-            h = hr.astype(np.float32)
+            h = target.astype(np.float32)
             blur = cv2.GaussianBlur(h, (0, 0), 1.0)
             target = np.clip(h + self.sharp_alpha * (h - blur), 0, 255)
         lr_t = torch.from_numpy(lr.astype(np.float32) / 255.0).unsqueeze(0)

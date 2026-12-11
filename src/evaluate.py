@@ -13,8 +13,9 @@ import cv2
 import numpy as np
 import torch
 
-from dataset import build_index, split_by_sequence, deterministic_lr
-from degrade import HR_W, HR_H, LR_W, LR_H
+from dataset import (build_index, split_by_sequence, deterministic_lr,
+                     stretch_to_out, OUT_W, OUT_H)
+from degrade import LR_W, LR_H
 from model import load_model, calc_psnr, calc_ssim
 
 
@@ -37,7 +38,7 @@ def tflite_predict(interp, in_d, out_d, gray_u8: np.ndarray) -> np.ndarray:
     interp.invoke()
     y = interp.get_tensor(out_d["index"]).astype(np.float32)
     out = (y - out_zp) * out_scale
-    return np.clip(np.round(out.reshape(HR_H, HR_W) * 255.0), 0, 255).astype(np.uint8)
+    return np.clip(np.round(out.reshape(OUT_H, OUT_W) * 255.0), 0, 255).astype(np.uint8)
 
 
 def main():
@@ -77,9 +78,12 @@ def main():
             sr = model(lr_f).clamp(0, 1)
         sr_u8 = (sr[0, 0].cpu().numpy() * 255.0).round().astype(np.uint8)
 
-        bic = cv2.resize(lr, (HR_W, HR_H), interpolation=cv2.INTER_CUBIC)
-        bil = cv2.resize(lr, (HR_W, HR_H), interpolation=cv2.INTER_LINEAR)
-        hr_f = torch.from_numpy(hr.astype(np.float32) / 255.0)[None, None].to(device)
+        # 目标域 = 480x800 拉伸域；基线 bicubic/bilinear 同域对比（模拟
+        # 旧显示链路"超分 480x640 再拉伸"的等效上界）
+        gt = stretch_to_out(hr)
+        bic = cv2.resize(lr, (OUT_W, OUT_H), interpolation=cv2.INTER_CUBIC)
+        bil = cv2.resize(lr, (OUT_W, OUT_H), interpolation=cv2.INTER_LINEAR)
+        hr_f = torch.from_numpy(gt.astype(np.float32) / 255.0)[None, None].to(device)
 
         def m(img_u8):
             t = torch.from_numpy(img_u8.astype(np.float32) / 255.0)[None, None].to(device)
@@ -97,7 +101,7 @@ def main():
             row["int8_sharp"] = sharpness(q8)
         rows.append(row)
         if i < args.panels:
-            panels.append((lr, bic, sr_u8, hr))
+            panels.append((lr, bic, sr_u8, gt))
 
     # ------------------------------------------------ 汇总
     def stat(key):
@@ -130,24 +134,25 @@ def main():
         w.writerows(rows)
 
     # ------------------------------------------------ 拼图 LR / bicubic / SR / HR
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    n = len(panels)
-    fig, axes = plt.subplots(n, 4, figsize=(16, 4 * n))
-    if n == 1:
-        axes = axes[None, :]
-    for r, (lr, bic, sr, hr) in enumerate(panels):
-        show_lr = cv2.resize(lr, (HR_W, HR_H), interpolation=cv2.INTER_NEAREST)
-        for c, (img, title) in enumerate((
-                (show_lr, "LR (nearest x2.5)"), (bic, "Bicubic 2.5x"),
-                (sr, "SR 2.5x"), (hr, "HR ground truth"))):
-            axes[r, c].imshow(img, cmap="inferno", vmin=0, vmax=255)
-            axes[r, c].set_title(title, fontsize=10)
-            axes[r, c].axis("off")
-    fig.tight_layout()
-    fig.savefig(os.path.join(args.out, "compare_panels.png"), dpi=110)
-    print(f"\nsaved {args.out}/compare_panels.png and eval_detail.csv")
+    if panels:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        n = len(panels)
+        fig, axes = plt.subplots(n, 4, figsize=(16, 4 * n))
+        if n == 1:
+            axes = axes[None, :]
+        for r, (lr, bic, sr, gt) in enumerate(panels):
+            show_lr = cv2.resize(lr, (OUT_W, OUT_H), interpolation=cv2.INTER_NEAREST)
+            for c, (img, title) in enumerate((
+                    (show_lr, "LR (nearest, 480x800)"), (bic, "Bicubic (480x800)"),
+                    (sr, "SR (480x800)"), (gt, "Target (480x800)"))):
+                axes[r, c].imshow(img, cmap="inferno", vmin=0, vmax=255)
+                axes[r, c].set_title(title, fontsize=10)
+                axes[r, c].axis("off")
+        fig.tight_layout()
+        fig.savefig(os.path.join(args.out, "compare_panels.png"), dpi=110)
+        print(f"\nsaved {args.out}/compare_panels.png and eval_detail.csv")
 
 
 if __name__ == "__main__":

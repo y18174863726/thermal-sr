@@ -1,19 +1,23 @@
-"""热成像 2.5x 超分网络（ThermalImagingDemo 专用）。
+"""热成像各向异性超分网络（ThermalImagingDemo 专用，输出满屏 480x800）。
 
 输入  (B, 1, 192, 256)  float32 [0,1]  —— YUYV 中的 Y 平面（旋转域，W=256 H=192）
-输出  (B, 1, 480, 640)  float32 ≈[0,1] —— 经 rotateRight90 后即 480x640 竖屏显示
+输出  (B, 1, 480, 800)  float32 ≈[0,1] —— 经 rotateRight90 后即 480x800 竖屏满屏
 
-2.5x 非整数缩放的实现：
-    Conv(feats -> 25ch) + PixelShuffle(5)  得到 5x
-    -> AvgPool2d(2)                        得到 2.5x
-全部为 Conv / depth_to_space / avg_pool，TFLite 原生支持。
+两级上采样（全部为 Conv / depth_to_space / avg_pool，TFLite 原生支持）：
+  第一级 均匀 2.5x：Conv(feats->25ch) + PixelShuffle(5) -> 5x，AvgPool(2) -> 2.5x
+  第二级 宽度 1.25x：Conv(1->25ch) + PixelShuffle(5) -> 5x，
+                     AvgPool((5,4))：高 /5 回原尺寸、宽 /4 -> 净宽 5/4
+  合计 (H, W) = (2.5, 3.125)：192x256 -> 480x800，与 H5 屏幕 1:1。
+
+为何各向异性：传感器是 4:3 采样，屏幕是 5:3。旧方案模型出 480x640 再由
+createScaledBitmap 拉伸到 480x800——二次双线性拉伸会抹掉超分刚做出来的
+锐度；让模型一步学到"超分+拉伸"，显示端零缩放直绘。
 
 结构沿用 STM32N6 项目 ESPCNResLight 的设计结论：
     - 残差块不带 BatchNorm（BN 会抹除像素级亮度对比度）
     - ReLU 激活（量化友好）
     - 融合层全局残差 fused = body + feat
-    - 全卷积，对输入尺寸只要求 H/W 能被 2 整除（x5 后再 /2）
-256x192 远高于参考项目的 24x32，浅层改用 3x3 卷积即可覆盖足够上下文。
+    - 全卷积，输入只需 H/W 能被 2 整除（x5 后再池化）
 """
 from __future__ import annotations
 
@@ -21,9 +25,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-SCALE = 5          # 像素重排倍率
-DOWN = 2           # 池化倍率
-TOTAL_SCALE = SCALE / DOWN  # 2.5
+SCALE = 5          # 像素重排倍率（两级共用）
+DOWN = 2           # 第一级池化倍率
+TOTAL_SCALE = SCALE / DOWN  # 2.5（高与宽同）
+WIDTH_POOL = 4     # 第二级宽度池化倍率：5/4 = 1.25
 
 
 class ResidualBlock(nn.Module):
@@ -54,6 +59,11 @@ class EspcnThermalSR(nn.Module):
         self.upsample = nn.Conv2d(feats, SCALE * SCALE, 3, padding=1)
         self.shuffle = nn.PixelShuffle(SCALE)
         self.downsample = nn.AvgPool2d(DOWN)
+        # 宽度级联：4:3(480x640) -> 5:3(480x800)。Conv(1->25)+PixelShuffle(5)
+        # 后高宽各 x5，池化核 (5,4)：高 /5 回原尺寸，宽 /4 得净 5/4
+        self.width_conv = nn.Conv2d(1, SCALE * SCALE, 3, padding=1)
+        self.width_shuffle = nn.PixelShuffle(SCALE)
+        self.width_pool = nn.AvgPool2d((SCALE, WIDTH_POOL))
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
                 nn.init.kaiming_normal_(m.weight, nonlinearity="relu")
@@ -63,8 +73,9 @@ class EspcnThermalSR(nn.Module):
     def forward(self, x):
         feat = self.shallow(x)
         fused = self.fusion(self.body(feat)) + feat
-        out = self.shuffle(self.upsample(fused))
-        return self.downsample(out)
+        out = self.downsample(self.shuffle(self.upsample(fused)))   # 均匀 2.5x
+        out = self.width_pool(self.width_shuffle(self.width_conv(out)))  # 宽 x1.25
+        return out
 
 
 # ---------------------------------------------------------------- 评估指标
@@ -96,6 +107,11 @@ def load_model(ckpt_path: str, feats: int = 16, n_res: int = 3,
     state = torch.load(ckpt_path, map_location=device)
     if isinstance(state, dict) and "model" in state:
         state = state["model"]
-    model.load_state_dict(state)
+    # strict=False：兼容宽度级联加入前的旧检查点（缺 width_* 键则随机初始化）
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    if missing:
+        print(f"load_model: missing keys (random init): {missing}")
+    if unexpected:
+        print(f"load_model: unexpected keys dropped: {unexpected}")
     model.eval()
     return model

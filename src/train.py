@@ -17,7 +17,8 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from dataset import (ThermalSrDataset, IndexEntry, build_index,
-                     split_by_sequence, deterministic_lr, worker_init)
+                     split_by_sequence, deterministic_lr, stretch_to_out,
+                     worker_init)
 from model import EspcnThermalSR, calc_psnr, calc_ssim
 
 
@@ -59,7 +60,9 @@ def validate(model, test_entries, device, max_images: int = 60) -> tuple[float, 
         lr, hr = deterministic_lr(entry)
         lr_t = torch.from_numpy(lr.astype(np.float32) / 255.0)[None, None].to(device)
         pred = model(lr_t).clamp(0, 1)
-        hr_t = torch.from_numpy(hr.astype(np.float32) / 255.0)[None, None].to(device)
+        # 模型输出 480x800（拉伸域），对比目标也须拉伸
+        gt = stretch_to_out(hr)
+        hr_t = torch.from_numpy(gt.astype(np.float32) / 255.0)[None, None].to(device)
         psnrs.append(calc_psnr(pred, hr_t))
         ssims.append(calc_ssim(pred, hr_t))
     model.train()
@@ -83,6 +86,8 @@ def main():
     ap.add_argument("--val_images", type=int, default=60)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--resume", default="")
+    ap.add_argument("--reset_best", action="store_true",
+                    help="热启动时重置 best_psnr 基线（目标域改变时用）")
     # ---- 清晰度配方（v6）：锐化目标 + 边缘损失加权 + 更强模糊退化 ----
     ap.add_argument("--sharp_alpha", type=float, default=0.0,
                     help=">0 时用 unsharp 后的 HR 作为回归目标，观感更锐")
@@ -133,10 +138,17 @@ def main():
     best_psnr = -1.0
     if args.resume:
         ck = torch.load(args.resume, map_location=device)
-        model.load_state_dict(ck["model"])
+        # strict=False：支持跨架构热启动（如旧 2.5x 检查点进 480x800 新架构，
+        # 缺失的 width_* 层随机初始化，其余全部继承）
+        missing, unexpected = model.load_state_dict(ck["model"], strict=False)
+        if missing:
+            print(f"resume: new-layer keys random-init: {missing}")
+        if unexpected:
+            print(f"resume: dropped unexpected keys: {unexpected}")
         start_epoch = ck.get("epoch", 0) + 1
-        best_psnr = ck.get("best_psnr", -1.0)
-        print(f"resumed from {args.resume} epoch={start_epoch}")
+        best_psnr = -1.0 if args.reset_best else ck.get("best_psnr", -1.0)
+        print(f"resumed from {args.resume} epoch={start_epoch} "
+              f"best_psnr={'reset' if args.reset_best else best_psnr}")
 
     l1_char = CharbonnierLoss()
     l_grad = GradientLoss()
