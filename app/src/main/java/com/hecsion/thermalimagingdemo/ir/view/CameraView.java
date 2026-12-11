@@ -44,17 +44,19 @@ public class CameraView extends TextureView implements ImageReader.OnImageAvaila
     private final SrEngine srEngine = new SrEngine();
     private final byte[] srY = new byte[SrEngine.IN_W * SrEngine.IN_H];
     private final byte[] srGray = new byte[SrEngine.OUT_W * SrEngine.OUT_H];
-    private final int[] srPixels = new int[SrEngine.OUT_W * SrEngine.OUT_H];
     private final int[] srRotPixels = new int[SrEngine.OUT_H * SrEngine.OUT_W];
     private final Bitmap srBitmap = Bitmap.createBitmap(SrEngine.OUT_H, SrEngine.OUT_W,
             Bitmap.Config.ARGB_8888);
     private int[] pseudoLut;
     private CommonParams.PseudoColorType lutMode;
     private boolean lutFailed;
-    /** 推理后反锐化强度（0 关闭）。3x3 盒式模糊做掩模，~2-4ms。 */
-    public static float SR_USM_AMOUNT = 0.35f;
+    /**
+     * 推理后反锐化强度，默认 0（关闭）：v9 模型的回归目标本身已含锐化成分，
+     * 再叠 USM 属双重锐化且费 2 遍全图循环（480x800 下约 20-30ms/帧）。
+     * 若观感偏软可调回 0.35 实验。
+     */
+    public static float SR_USM_AMOUNT = 0f;
     private final int[] usmH = new int[SrEngine.OUT_W * SrEngine.OUT_H];
-    private final int[] usmV = new int[SrEngine.OUT_W * SrEngine.OUT_H];
 
     private final HandlerThread processThread = new HandlerThread("camera_view_thread");
 
@@ -103,7 +105,9 @@ public class CameraView extends TextureView implements ImageReader.OnImageAvaila
     public void onImageAvailable(ImageReader reader) {
         if (getVisibility() != VISIBLE || getWidth() * getHeight() == 0) return;
         // convert YUV422 I420
-        try (Image image = reader.acquireNextImage()) {
+        // acquireLatestImage：SR 慢于出帧率时直接取最新帧，丢弃积压的旧帧，
+        // 降低延迟（maxImages=2 时旧帧自动释放）
+        try (Image image = reader.acquireLatestImage()) {
             if (image == null) {
                 return;
             }
@@ -118,15 +122,21 @@ public class CameraView extends TextureView implements ImageReader.OnImageAvaila
             } else {
                 result = renderNative(pseudoColorMode);
             }
-            Bitmap scaled = Bitmap.createScaledBitmap(result, getWidth(), getHeight(), true);
-            CommonUtils.mainExecute(() ->{
-                Canvas canvas = lockCanvas();
-                if (canvas == null) {
-                    return;
-                }
-                canvas.drawBitmap(scaled, 0, 0, null);
+            // 满屏 1:1 时直绘（省一次 384K 像素双线性缩放 + 每帧 ~1.5MB 位图分配），
+            // 仅在视图几何与输出不一致时才走缩放
+            final Bitmap toDraw;
+            if (result.getWidth() == getWidth() && result.getHeight() == getHeight()) {
+                toDraw = result;
+            } else {
+                toDraw = Bitmap.createScaledBitmap(result, getWidth(), getHeight(), true);
+            }
+            // TextureView.lockCanvas 允许任意线程：直接在本处理线程绘制，
+            // 省一次主线程投递往返（降低抖动），主线程零参与
+            Canvas canvas = lockCanvas();
+            if (canvas != null) {
+                canvas.drawBitmap(toDraw, 0, 0, null);
                 unlockCanvasAndPost(canvas);
-            });
+            }
             updateStats();
         }
     }
@@ -151,25 +161,41 @@ public class CameraView extends TextureView implements ImageReader.OnImageAvaila
                 srY[i] = imageYUV[i * 2];
             }
             renderStage = "infer";
-            srEngine.run(srY, srGray);
+            // runInfer 只做量化+推理，反量化留给下面的融合遍（省 2 遍全图循环）
+            srEngine.runInfer(srY);
             lastInferenceMs = srEngine.lastInferenceMs();
-            renderStage = "usm";
-            if (SR_USM_AMOUNT > 0f) {
-                unsharpMask(srGray);
-            }
             renderStage = "lut";
             int[] lut = getPseudoLut(pseudoColorMode);
-            renderStage = "colorize";
-            for (int i = 0; i < srGray.length; i++) {
-                srPixels[i] = lut[srGray[i] & 0xFF];
-            }
-            renderStage = "rotate";
+            renderStage = "fuse-rotate";
+            // 单遍融合：int8 反量化 -> LUT 着色 -> 右旋 90°，直接写最终像素。
+            // 旧实现是 反量化/着色/旋转 三遍各 384K 循环 + 中间数组，现在一遍完成
             // 右旋90度：src W=800 H=480 -> dst W'=480 H'=800（竖屏满屏）
             final int SW = SrEngine.OUT_W, SH = SrEngine.OUT_H;
             final int DW = SrEngine.OUT_H;
-            for (int y = 0; y < SrEngine.OUT_W; y++) {
-                for (int x = 0; x < DW; x++) {
-                    srRotPixels[y * DW + x] = srPixels[(SH - 1 - x) * SW + y];
+            final byte[] raw = srEngine.rawOutput();
+            final float osc = srEngine.getOutScale();
+            final int ozp = srEngine.getOutZeroPoint();
+            if (SR_USM_AMOUNT > 0f) {
+                // 可选锐化路径：需要灰度中间量，从 raw 反量化（不再重复推理）
+                renderStage = "usm";
+                for (int i = 0; i < srGray.length; i++) {
+                    int v = Math.round((raw[i] - ozp) * osc * 255f);
+                    srGray[i] = (byte) Math.max(0, Math.min(255, v));
+                }
+                unsharpMask(srGray);
+                for (int y = 0; y < SW; y++) {
+                    for (int x = 0; x < DW; x++) {
+                        srRotPixels[y * DW + x] = lut[srGray[(SH - 1 - x) * SW + y] & 0xFF];
+                    }
+                }
+            } else {
+                for (int y = 0; y < SW; y++) {
+                    for (int x = 0; x < DW; x++) {
+                        int v = Math.round((raw[(SH - 1 - x) * SW + y] - ozp) * osc * 255f);
+                        if (v < 0) v = 0;
+                        else if (v > 255) v = 255;
+                        srRotPixels[y * DW + x] = lut[v];
+                    }
                 }
             }
             renderStage = "bitmap";

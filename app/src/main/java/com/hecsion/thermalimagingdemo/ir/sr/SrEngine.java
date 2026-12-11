@@ -30,11 +30,14 @@ public final class SrEngine {
     private static final String MODEL_FILE_FP32 = "sr_2_5x_fp32.tflite";
     private static final String MODEL_FILE_INT8 = "sr_2_5x_int8.tflite";
     /**
-     * 32 位设备 XNNPACK 开关。真机实测结论（v7a，无 ARMv8 INT8 点积指令）：
-     * feats32-INT8 上 XNNPACK 略有帮助（250ms vs 参考~390ms），但 feats8-INT8
-     * 上反而拖累约 5 倍（170ms vs 参考~30ms）——小模型必须关闭。
+     * 32 位设备 XNNPACK 开关（默认开）。
+     * 证据链修正：v7.3 实测 feats32-INT8 + XNNPACK + ByteBuffer 在本机稳定运行
+     * （250ms，无闪退无异常）；v8/v8.1「XNNPACK 拖累小模型 5 倍」的结论是被
+     * 四维数组 ~150ms IO 税污染的误判（当时开关前后同为 170ms，被税掩盖）。
+     * XNNPACK 是本机唯一能把卷积铺到多核的路径（参考内核基本单线程）。
+     * 若极端情况下闪退，改回 false 即回落参考内核。
      */
-    public static final boolean TRY_XNNPACK_ON_32BIT = false;
+    public static final boolean TRY_XNNPACK_ON_32BIT = true;
     public static final int IN_W = 256;
     public static final int IN_H = 192;
     /** 旋转域 landscape：W=800 H=480；rotateRight90 后为竖屏 480 宽 x 800 高满屏。 */
@@ -91,9 +94,8 @@ public final class SrEngine {
         try {
             ByteBuffer model = readAsset(context, modelFile);
             Interpreter.Options options = new Interpreter.Options();
-            options.setNumThreads(4);
-            // 32 位 ARM 上 XNNPACK 的 INT8 内核有崩溃记录（SIGSEGV，Java 层无法捕获），
-            // 默认走 TFLite 参考内核（NEON 优化，速度慢一些但稳定）。64 位设备保持 XNNPACK。
+            // 8 核设备：6 线程铺开卷积，留 2 核给采集/合成/系统
+            options.setNumThreads(6);
             boolean is64Bit = Build.SUPPORTED_64_BIT_ABIS != null
                     && Build.SUPPORTED_64_BIT_ABIS.length > 0;
             options.setUseXNNPACK(is64Bit || TRY_XNNPACK_ON_32BIT);
@@ -161,6 +163,27 @@ public final class SrEngine {
      * @param outGray 长度 OUT_PIXELS 的输出灰度
      */
     public void run(byte[] yPlane, byte[] outGray) {
+        runInfer(yPlane);
+        if (isFloat) {
+            final float[][][] oplane = outArrF[0];
+            for (int y = 0; y < OUT_H; y++) {
+                final int base = y * OUT_W;
+                for (int x = 0; x < OUT_W; x++) {
+                    int v = Math.round(oplane[y][x][0] * 255f);
+                    outGray[base + x] = (byte) Math.max(0, Math.min(255, v));
+                }
+            }
+        } else {
+            // int8 -> uint8 反量化
+            for (int i = 0; i < OUT_PIXELS; i++) {
+                int v = Math.round((outScratch[i] - outZeroPoint) * outScale * 255f);
+                outGray[i] = (byte) Math.max(0, Math.min(255, v));
+            }
+        }
+    }
+
+    /** 只做 量化+推理+回拷，反量化留给渲染层与其着色/旋转单遍融合（省 2 遍全图循环）。 */
+    public void runInfer(byte[] yPlane) {
         long t0 = System.nanoTime();
         if (isFloat) {
             final float[][][] plane = inArrF[0];
@@ -171,14 +194,6 @@ public final class SrEngine {
                 }
             }
             interpreter.run(inArrF, outArrF);
-            final float[][][] oplane = outArrF[0];
-            for (int y = 0; y < OUT_H; y++) {
-                final int base = y * OUT_W;
-                for (int x = 0; x < OUT_W; x++) {
-                    int v = Math.round(oplane[y][x][0] * 255f);
-                    outGray[base + x] = (byte) Math.max(0, Math.min(255, v));
-                }
-            }
         } else {
             // /255 -> int8 量化
             for (int i = 0; i < IN_PIXELS; i++) {
@@ -193,13 +208,21 @@ public final class SrEngine {
             interpreter.run(inBuf, outBuf);
             outBuf.rewind();
             outBuf.get(outScratch);
-            // int8 -> uint8 反量化
-            for (int i = 0; i < OUT_PIXELS; i++) {
-                int v = Math.round((outScratch[i] - outZeroPoint) * outScale * 255f);
-                outGray[i] = (byte) Math.max(0, Math.min(255, v));
-            }
         }
         lastInferenceMs = (System.nanoTime() - t0) / 1_000_000f;
+    }
+
+    /** runInfer 后的原始 int8 输出（有符号字节，OUT_PIXELS 长），供融合反量化。 */
+    public byte[] rawOutput() {
+        return outScratch;
+    }
+
+    public float getOutScale() {
+        return outScale;
+    }
+
+    public int getOutZeroPoint() {
+        return outZeroPoint;
     }
 
     /** 最近一次 run() 的量化+推理+反量化耗时（毫秒），供 FPS 调试显示。 */
